@@ -499,7 +499,11 @@ mod tests {
             manual("33333333", 38_888),
         ];
         release_connected_endpoints(&mut visible, None);
-        assert!(visible[..2].iter().all(|p| p.source == PeerSource::Discovery));
+        assert!(
+            visible[..2]
+                .iter()
+                .all(|p| p.source == PeerSource::Discovery)
+        );
         assert_eq!(visible[2].source, PeerSource::Manual);
     }
 

@@ -2116,6 +2116,7 @@ impl RootView {
         ) {
             Ok(true) => {
                 self.push_log(LogEntry::info("正在启动互传接收服务…"));
+                mc_core::peers::release_connected_endpoints(&mut self.peers, None);
                 self.clipboard_retry
                     .apply(ClipboardRetryEvent::ServiceStarted, self.now_secs());
                 self.clipboard_connecting = false;
