@@ -15,7 +15,8 @@ pub const LIVE_TTL_SECS: f64 = 1800.0;
 /// A manually entered address that answered a `Hello` probe, or a peer that
 /// accepted a connection, has proved its address works. mDNS only advertises
 /// where a device believes it listens, so a later mDNS refresh or a stale scan
-/// must not silently replace a proven endpoint with an unverified one.
+/// must not silently replace a proven endpoint with an unverified one while
+/// the connection is alive. Release connection-only protection when it ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerSource {
@@ -186,6 +187,8 @@ pub trait PeerObservation: Clone {
     fn peer_did(&self) -> &str;
     /// How the endpoint was obtained.
     fn peer_source(&self) -> PeerSource;
+    /// Changes the endpoint's observation source after a link transition.
+    fn set_peer_source(&mut self, source: PeerSource);
 }
 
 impl PeerObservation for DiscoveredPeer {
@@ -195,6 +198,27 @@ impl PeerObservation for DiscoveredPeer {
 
     fn peer_source(&self) -> PeerSource {
         self.source
+    }
+
+    fn set_peer_source(&mut self, source: PeerSource) {
+        self.source = source;
+    }
+}
+
+/// Releases connection-only endpoint protection after a link is lost.
+///
+/// A successful connection proves an address only for that connection. Once
+/// disconnected, a new discovery for the same DID must be able to replace it
+/// after DHCP, roaming or a phone service restart. `None` releases every
+/// connected endpoint when the service or host resumes without a live link.
+/// Manual probes keep their separate precedence; unrelated DIDs are untouched.
+pub fn release_connected_endpoints<T: PeerObservation>(peers: &mut [T], did: Option<&str>) {
+    for peer in peers {
+        if peer.peer_source() == PeerSource::Connected
+            && did.is_none_or(|did| peer.peer_did().eq_ignore_ascii_case(did))
+        {
+            peer.set_peer_source(PeerSource::Discovery);
+        }
     }
 }
 
@@ -423,6 +447,60 @@ mod tests {
         // stale manual probe rather than being dropped.
         let round = overlay_verified_peers(vec![connected.clone()], &[manual("11223344", 1)]);
         assert_eq!(round, vec![connected]);
+    }
+
+    #[test]
+    fn disconnected_phone_accepts_a_new_ip_without_restarting_the_client() {
+        let mut old = peer("11223344", 49_821);
+        old.source = PeerSource::Connected;
+        let mut updated = old.clone();
+        updated.ip = "192.0.2.180".into();
+        updated.source = PeerSource::Discovery;
+
+        let mut visible = overlay_verified_peers(vec![updated.clone()], std::slice::from_ref(&old));
+        assert_eq!(visible, [old], "a live connection retains its address");
+        release_connected_endpoints(&mut visible, Some("11223344"));
+        // A missed scan must not restore the old Connected classification.
+        visible = overlay_verified_peers(vec![], &visible);
+        for _ in 0..3 {
+            visible = overlay_verified_peers(vec![updated.clone()], &visible);
+            assert_eq!(visible, [updated.clone()]);
+        }
+    }
+
+    #[test]
+    fn disconnected_phone_accepts_a_new_port_and_preserves_other_connections() {
+        let mut connected = peer("abcdef12", 49_821);
+        connected.source = PeerSource::Connected;
+        let other = DiscoveredPeer {
+            source: PeerSource::Connected,
+            ..peer("55667788", 40_000)
+        };
+        let mut visible = vec![connected, other.clone(), manual("99999999", 38_888)];
+        release_connected_endpoints(&mut visible, Some("ABCDEF12"));
+        let updated = peer("abcdef12", 50_000);
+        let round = overlay_verified_peers(vec![updated.clone()], &visible);
+        assert!(round.contains(&updated));
+        assert!(round.contains(&other));
+        assert!(round.contains(&manual("99999999", 38_888)));
+    }
+
+    #[test]
+    fn service_reset_releases_all_connections_but_keeps_manual_probes() {
+        let mut visible = vec![
+            DiscoveredPeer {
+                source: PeerSource::Connected,
+                ..peer("11111111", 49_821)
+            },
+            DiscoveredPeer {
+                source: PeerSource::Connected,
+                ..peer("22222222", 49_822)
+            },
+            manual("33333333", 38_888),
+        ];
+        release_connected_endpoints(&mut visible, None);
+        assert!(visible[..2].iter().all(|p| p.source == PeerSource::Discovery));
+        assert_eq!(visible[2].source, PeerSource::Manual);
     }
 
     #[test]

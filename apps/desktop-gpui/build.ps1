@@ -77,6 +77,17 @@ if ($Release) {
 Set-Location $PSScriptRoot
 
 # --- Build ---
+if ($env:GITHUB_ACTIONS -eq "true") {
+    # Cloud release builds validate both workspaces before packaging.
+    $gate = Join-Path $PSScriptRoot "..\..\gate.ps1"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $gate
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Set-Location (Join-Path $PSScriptRoot "..\..")
+    cargo build --release --locked -p mc-daemon
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Set-Location $PSScriptRoot
+}
+
 # A running instance locks the exe; stop it before relinking.
 Get-Process MiConnectLite, mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300

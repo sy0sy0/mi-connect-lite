@@ -35,6 +35,8 @@ Windows 11 的 MiConnectLite 是 `apps/desktop-gpui` 下的纯 Rust 托盘应用
 
 ## 设备身份
 
+同账号连接成功后，当前地址会受到保护，避免后台扫描覆盖正在使用的连接。连接断开、连接失败或系统唤醒后会解除该保护；手机更换 Wi-Fi 地址或互传端口时，下一轮发现会更新连接目标并自动重连。地址变化会写入日志，无需退出客户端来清除旧地址。
+
 Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）。Windows 的 hardware / model / OS 字段仍为 `Windows`、`Windows PC` 等平台信息，但手机「小米互传」卡片按 `device_type` 在本地选择标题与图标，因此仍会显示「我的 MacBook」及苹果电脑图标；无法通过广播名称自定义。只有通知同步使用的 Mesh 帧是例外，使用 `TYPE_PAD (2)` + `NotificationTrans`。投屏/相机打开前会暂停同账号 Mesh，关闭最后一个媒体窗口后自动重连并恢复通知订阅。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 壳启动默认保留已签发的稳定 DID；自动重签只在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行。需要重新签发证书时，请重新登录或运行 `mcl cert-enroll --force`。

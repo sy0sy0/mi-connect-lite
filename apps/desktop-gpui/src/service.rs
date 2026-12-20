@@ -178,6 +178,10 @@ impl mc_core::peers::PeerObservation for Discovered {
     fn peer_source(&self) -> mc_core::peers::PeerSource {
         self.source
     }
+
+    fn set_peer_source(&mut self, source: mc_core::peers::PeerSource) {
+        self.source = source;
+    }
 }
 
 /// Owns the receiver worker thread and the event queue it feeds.

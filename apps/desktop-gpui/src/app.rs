@@ -1269,6 +1269,7 @@ impl RootView {
 
     /// Manually disconnects the clipboard mesh and inhibits auto-reconnect until re-enabled.
     fn manual_disconnect_clipboard(&mut self, cx: &mut Context<Self>) {
+        mc_core::peers::release_connected_endpoints(&mut self.peers, None);
         self.clipboard_user_disconnected = true;
         self.clipboard_connecting = false;
         self.clipboard_connect_started = None;
@@ -1294,6 +1295,7 @@ impl RootView {
     fn pause_mesh_for_media(&mut self) {
         let was_active = self.mesh_synced || self.clipboard_connecting;
         let disconnect_sent = self.service.disconnect_mesh();
+        mc_core::peers::release_connected_endpoints(&mut self.peers, None);
         self.mesh_synced = false;
         self.mesh_peer_did = None;
         self.clipboard_connecting = false;
@@ -1341,6 +1343,7 @@ impl RootView {
             return;
         }
         let _ = self.service.disconnect_mesh();
+        mc_core::peers::release_connected_endpoints(&mut self.peers, None);
         self.mesh_synced = false;
         self.mesh_peer_did = None;
         self.clipboard_connecting = false;
@@ -2265,7 +2268,7 @@ impl RootView {
                     // The peer accepted a connection at the currently
                     // displayed endpoint for this DID. Remember it as
                     // connected so a later discovery refresh cannot replace
-                    // that endpoint solely by DID.
+                    // that endpoint solely by DID while the link is alive.
                     if let Some(peer) = self
                         .peers
                         .iter_mut()
@@ -2279,6 +2282,7 @@ impl RootView {
                     )));
                 }
                 ServiceEvent::PeerDisconnected { did } => {
+                    mc_core::peers::release_connected_endpoints(&mut self.peers, Some(&did));
                     // Discovery can report unrelated devices (including this
                     // host's own stale ids). Only the peer that owns the live
                     // mesh may tear down clipboard/notification connection state.
@@ -2319,6 +2323,7 @@ impl RootView {
                     self.push_log(LogEntry::success(format!("同账号 Mesh 已同步：{did}")));
                 }
                 ServiceEvent::ClipboardFailed { error } => {
+                    mc_core::peers::release_connected_endpoints(&mut self.peers, None);
                     self.clipboard_connecting = false;
                     self.clipboard_connect_started = None;
                     self.mesh_synced = false;
@@ -2328,10 +2333,21 @@ impl RootView {
                     self.push_log(LogEntry::warn(format!("剪贴板连接失败：{error}")));
                 }
                 ServiceEvent::PeersDiscovered { peers } => {
-                    // Keep manually confirmed / connected endpoints for this
-                    // DID even when a background mDNS round returns a stale or
-                    // misparsed address for it.
+                    // Keep manual and live connection endpoints protected.
+                    // A disconnect or failed attempt releases connection-only
+                    // protection so discovery can replace a stale IP or port.
                     let peers = mc_core::peers::overlay_verified_peers(peers, &self.peers);
+                    for peer in peers.iter().filter(|peer| peer.same_account) {
+                        if let Some(old) = self.peers.iter().find(|old| {
+                            old.did.eq_ignore_ascii_case(&peer.did)
+                                && (old.ip != peer.ip || old.port != peer.port)
+                        }) {
+                            self.push_log(LogEntry::info(format!(
+                                "设备连接地址已更新：{}:{} → {}:{}",
+                                old.ip, old.port, peer.ip, peer.port
+                            )));
+                        }
+                    }
                     let count = peers.len();
                     self.peers = peers;
                     self.sort_peers_with_pin();
@@ -2626,6 +2642,7 @@ impl RootView {
             // 账号手机上线” forever. Cancel the stale attempt and schedule the
             // normal automatic retry.
             let _ = self.service.disconnect_mesh();
+            mc_core::peers::release_connected_endpoints(&mut self.peers, None);
             self.clipboard_connecting = false;
             self.clipboard_connect_started = None;
             self.mesh_synced = false;
@@ -6282,6 +6299,13 @@ mod headless {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.with(|view, _| {
             view.settings.notification_sync = true;
+            view.peers = vec![peer_with_source(
+                "9160C327",
+                "Xiaomi",
+                "192.0.2.10",
+                true,
+                mc_core::peers::PeerSource::Connected,
+            )];
             view.notification_sync = NotificationSync {
                 state: "waiting_mesh".to_owned(),
                 ..NotificationSync::default()
@@ -6316,6 +6340,7 @@ mod headless {
             assert!(view.mesh_synced);
             assert_eq!(view.mesh_peer_did.as_deref(), Some("9160C327"));
             assert_eq!(view.notification_sync.state, "active");
+            assert_eq!(view.peers[0].source, mc_core::peers::PeerSource::Connected);
             assert!(
                 view.log
                     .iter()
@@ -6329,6 +6354,89 @@ mod headless {
             assert!(view.poll());
             assert!(!view.mesh_synced);
             assert!(view.mesh_peer_did.is_none());
+            assert_eq!(view.peers[0].source, mc_core::peers::PeerSource::Discovery);
+        });
+    }
+
+    #[test]
+    fn phone_disconnect_then_discovery_adopts_the_new_ip() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![peer_with_source(
+                "11223344",
+                "Xiaomi",
+                "192.0.2.10",
+                true,
+                mc_core::peers::PeerSource::Connected,
+            )];
+            view.mesh_synced = true;
+            view.mesh_peer_did = Some("11223344".to_owned());
+            view.service
+                .push_event_for_test(ServiceEvent::PeerDisconnected {
+                    did: "11223344".to_owned(),
+                });
+            view.service
+                .push_event_for_test(ServiceEvent::PeersDiscovered {
+                    peers: vec![peer("11223344", "Xiaomi", "192.0.2.20", true)],
+                });
+            assert!(view.poll());
+            assert!(!view.mesh_synced);
+            assert_eq!(view.peers[0].ip, "192.0.2.20");
+            assert_eq!(view.peers[0].source, mc_core::peers::PeerSource::Discovery);
+            assert!(view.log.iter().any(|entry| {
+                entry.message == "设备连接地址已更新：192.0.2.10:288 → 192.0.2.20:288"
+            }));
+        });
+    }
+
+    #[test]
+    fn failed_connection_releases_the_old_endpoint_before_the_next_scan() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![peer_with_source(
+                "11223344",
+                "Xiaomi",
+                "192.0.2.10",
+                true,
+                mc_core::peers::PeerSource::Connected,
+            )];
+            view.clipboard_connecting = true;
+            view.service
+                .push_event_for_test(ServiceEvent::ClipboardFailed {
+                    error: "test timeout".to_owned(),
+                });
+            view.service
+                .push_event_for_test(ServiceEvent::PeersDiscovered {
+                    peers: vec![peer("11223344", "Xiaomi", "192.0.2.20", true)],
+                });
+            assert!(view.poll());
+            assert!(!view.clipboard_connecting);
+            assert_eq!(view.peers[0].ip, "192.0.2.20");
+        });
+    }
+
+    #[test]
+    fn connection_deadline_releases_the_old_endpoint() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.peers = vec![peer_with_source(
+                "11223344",
+                "Xiaomi",
+                "192.0.2.10",
+                true,
+                mc_core::peers::PeerSource::Connected,
+            )];
+            view.clipboard_connecting = true;
+            view.clipboard_connect_started = Some(Instant::now() - Duration::from_secs(9));
+            assert!(view.poll());
+            assert!(!view.clipboard_connecting);
+            assert_eq!(view.peers[0].source, mc_core::peers::PeerSource::Discovery);
+            view.service
+                .push_event_for_test(ServiceEvent::PeersDiscovered {
+                    peers: vec![peer("11223344", "Xiaomi", "192.0.2.20", true)],
+                });
+            assert!(view.poll());
+            assert_eq!(view.peers[0].ip, "192.0.2.20");
         });
     }
 
